@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import mammoth from 'mammoth';
 import {
   AudioLines,
   FileText,
@@ -155,6 +156,7 @@ export function App() {
   });
   const [isBatchRunning, setIsBatchRunning] = useState<boolean>(false);
   const [isRefPlaying, setIsRefPlaying] = useState<boolean>(false);
+  const [scriptFileError, setScriptFileError] = useState<string | null>(null);
   const [seekRequest, setSeekRequest] = useState<{ timeSec: number; nonce: number } | null>(null);
 
   const targetInputRef = useRef<HTMLInputElement | null>(null);
@@ -266,8 +268,36 @@ export function App() {
 
   const handleScriptFile = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    const text = await fileList[0].text();
-    setReferenceScript(text);
+    const file = fileList[0];
+    setScriptFileError(null);
+    const lowerName = file.name.toLowerCase();
+
+    try {
+      if (
+        lowerName.endsWith('.docx') ||
+        file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      ) {
+        const arrayBuffer = await file.arrayBuffer();
+        const result = await mammoth.extractRawText({ arrayBuffer });
+        const extracted = result.value.replace(/\r\n/g, '\n').trim();
+        if (!extracted) {
+          setScriptFileError('No readable text found inside this .docx document.');
+          return;
+        }
+        setReferenceScript(extracted);
+        return;
+      }
+
+      if (lowerName.endsWith('.doc')) {
+        setScriptFileError('Legacy binary .doc files are not supported—please save as .docx or .txt.');
+        return;
+      }
+
+      const text = await file.text();
+      setReferenceScript(text);
+    } catch (err: any) {
+      setScriptFileError(err?.message || 'Failed to read script file.');
+    }
   };
 
   const removeSample = (id: string) => {
@@ -922,14 +952,17 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => scriptInputRef.current?.click()}
-                  className="text-xs text-blue-600 dark:text-cyan-400 hover:underline"
+                  className="text-xs text-blue-600 dark:text-cyan-400 hover:underline whitespace-nowrap"
                 >
-                  Load .txt
+                  Upload .txt / .docx
                 </button>
                 {referenceScript && (
                   <button
                     type="button"
-                    onClick={() => setReferenceScript('')}
+                    onClick={() => {
+                      setReferenceScript('');
+                      setScriptFileError(null);
+                    }}
                     className="text-xs text-slate-500 hover:text-red-600 dark:hover:text-red-400"
                   >
                     Clear
@@ -941,7 +974,7 @@ export function App() {
             <input
               ref={scriptInputRef}
               type="file"
-              accept=".txt,.srt,.md"
+              accept=".txt,.srt,.md,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
               className="hidden"
               onChange={(e) => {
                 handleScriptFile(e.target.files);
@@ -951,13 +984,21 @@ export function App() {
 
             <textarea
               value={referenceScript}
-              onChange={(e) => setReferenceScript(e.target.value)}
+              onChange={(e) => {
+                setReferenceScript(e.target.value);
+                if (scriptFileError) setScriptFileError(null);
+              }}
               rows={6}
-              placeholder="Paste the ElevenLabs V4 script here (e.g., [sigh] Wait—are you serious right now? I told you not to open that door!). Leave blank for script-free acoustic QC."
+              placeholder="Paste the ElevenLabs V4 script here or upload a .txt / .docx file (e.g., [sigh] Wait—are you serious right now?). Leave blank for script-free acoustic QC."
               className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 p-2.5 text-xs leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 dark:focus:ring-cyan-500"
             />
+            {scriptFileError && (
+              <p className="text-[11px] text-red-600 dark:text-red-400 mt-1.5">
+                {scriptFileError}
+              </p>
+            )}
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-2 leading-relaxed">
-              Used for Emotion, Non-verbals ([cough], [sigh], stuttering), Prosody, Pronunciation, and Added/Missing Word detection.
+              Supports .docx, .txt, .srt, and .md scripts. Used for Emotion, Non-verbals ([cough], [sigh], stuttering), Prosody, Pronunciation, and Added/Missing Word detection.
             </p>
           </section>
 
@@ -1230,6 +1271,9 @@ export function App() {
                   {selectedSample.report.pronunciationDetails && (
                     <PronunciationBreakdownPanel
                       details={selectedSample.report.pronunciationDetails}
+                      sampleName={selectedSample.name}
+                      modelUsed={selectedSample.report.modelUsed}
+                      analyzedAt={selectedSample.report.analyzedAt}
                       onSeekTo={(timeSec) =>
                         setSeekRequest({ timeSec, nonce: Date.now() })
                       }

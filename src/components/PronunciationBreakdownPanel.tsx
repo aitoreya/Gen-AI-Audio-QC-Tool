@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download } from 'lucide-react';
 import type { PronunciationDetails } from '../types/qc';
 import { formatTimeSec } from '../utils/audioDsp';
 
 interface PronunciationBreakdownPanelProps {
   details: PronunciationDetails;
   onSeekTo: (timeSec: number) => void;
+  sampleName?: string;
+  modelUsed?: string;
+  analyzedAt?: string;
 }
 
 function fmtScore(score: number | null): string {
@@ -22,6 +25,9 @@ function scoreColorClass(score: number | null): string {
 export const PronunciationBreakdownPanel: React.FC<PronunciationBreakdownPanelProps> = ({
   details,
   onSeekTo,
+  sampleName,
+  modelUsed,
+  analyzedAt,
 }) => {
   const [expandedWords, setExpandedWords] = useState<Record<string, boolean>>({});
 
@@ -36,9 +42,36 @@ export const PronunciationBreakdownPanel: React.FC<PronunciationBreakdownPanelPr
     }));
   };
 
+  const handleDownloadJson = () => {
+    const payload = {
+      fileName: sampleName || null,
+      modelUsed: modelUsed || null,
+      analyzedAt: analyzedAt || new Date().toISOString(),
+      pronunciationSummaryScores: {
+        A_generalPronunciation: details.generalScore,
+        B_targetWordsIpaScore: details.targetWordsIpaScore,
+        C_targetWordsReferenceScore: details.targetWordsReferenceScore,
+        D_targetWordsAccuracyMean: details.targetWordsAccuracyMean,
+        combinedPronunciationScore: details.combinedPronunciationScore,
+      },
+      targetWordBreakdowns: details.targetWordBreakdowns,
+    };
+
+    const baseName = sampleName
+      ? sampleName.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_')
+      : 'audio';
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${baseName}-pronunciation-breakdown-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-lg overflow-hidden">
-      <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-baseline justify-between gap-3">
+      <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
             Pronunciation Reference Breakdown (A–D)
@@ -47,14 +80,24 @@ export const PronunciationBreakdownPanel: React.FC<PronunciationBreakdownPanelPr
             Instance-level verification of Target Words against user-defined IPA spellings and uploaded Reference Audio variations.
           </p>
         </div>
-        {details.combinedPronunciationScore !== null && (
-          <div className="font-mono text-xs text-slate-600 dark:text-slate-300">
-            Combined Overall Axis:{' '}
-            <strong className={scoreColorClass(details.combinedPronunciationScore)}>
-              {fmtScore(details.combinedPronunciationScore)} / 5.0
-            </strong>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-4">
+          {details.combinedPronunciationScore !== null && (
+            <div className="font-mono text-xs text-slate-600 dark:text-slate-300">
+              Combined Overall Axis:{' '}
+              <strong className={scoreColorClass(details.combinedPronunciationScore)}>
+                {fmtScore(details.combinedPronunciationScore)} / 5.0
+              </strong>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={handleDownloadJson}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Download JSON
+          </button>
+        </div>
       </div>
 
       {/* 4-column A-D Score Summary Strip */}
