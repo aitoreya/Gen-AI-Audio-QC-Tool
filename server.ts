@@ -19,10 +19,21 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const MODEL_ID = 'gemini-3.5-flash-lite';
+const EXTRACTION_MODEL_ID = 'gemini-3.5-flash-lite';
+const DECISIONS_MODEL_ID = 'gemini-decision-2';
 const INLINE_AUDIO_LIMIT_BYTES = 8 * 1024 * 1024;
 
 const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+const decisionsAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   apiVersion: 'v1beta',
   httpOptions: {
@@ -359,7 +370,7 @@ Scoring Rubrics (0.0 to 5.0):
    - 5.0 = Completely clean, zero clicks or pops.
    - 0.0 = Frequent or severe audible clicks, pops, or splice glitches.${targetWordRules}
 
-Keep findings concrete, specific, and grounded in what is actually heard in the audio. Include timestamps in seconds whenever you notice a localized defect.`;
+Keep findings concrete, specific, and grounded in what is actually heard in the audio. Include timestamps in seconds whenever you notice a localized defect, and ensure every timeSec is strictly within the audio duration.`;
 }
 
 function buildUserPrompt(payload: AnalyzePayload): string {
@@ -398,7 +409,7 @@ function buildUserPrompt(payload: AnalyzePayload): string {
     lines.push(
       '',
       'Measured Acoustic DSP Telemetry (ITU-R BS.1770-4 K-weighted):',
-      `- Duration: ${d.durationSec}s | Sample Rate: ${d.sampleRate} Hz | Channels: ${d.channels}`,
+      `- Duration: ${d.durationSec}s (every reported timeSec must be between 0 and ${d.durationSec}) | Sample Rate: ${d.sampleRate} Hz | Channels: ${d.channels}`,
       `- Integrated Loudness: ${d.integratedLufs} LUFS (target: -16.0 LUFS)`,
       `- Estimated Noise Floor: ${d.noiseFloorLufs} LUFS (method: ${d.noiseFloorMethod}; rubric: 5.0 <= -60 LUFS, 0.0 >= -20 LUFS)`,
       `- True Peak: ${d.truePeakDb} dBTP | Clipped Samples: ${d.clippedSamples}`,
@@ -412,6 +423,212 @@ function buildUserPrompt(payload: AnalyzePayload): string {
   }
 
   return lines.join('\n');
+}
+
+const SIX_LEVEL_QUALITY_RUBRIC = (label0: string, label5: string): string[] => [
+  `0 - ${label0}`,
+  '1 - Very poor; severe defects throughout.',
+  '2 - Below standard; clear noticeable flaws.',
+  '3 - Acceptable; minor or occasional flaws.',
+  '4 - Good; clean with only negligible blemishes.',
+  `5 - ${label5}`,
+];
+
+function buildDecisionQuestions(params: {
+  hasScript: boolean;
+  hasRefAudio: boolean;
+  payload: AnalyzePayload;
+  transcribedText: string;
+  wordAccuracyPct: number | null;
+  missingWords: string[];
+  addedWords: string[];
+  targetWords: TargetWordPayloadItem[];
+  parsedBreakdowns: any[];
+}): Record<string, any> {
+  const {
+    hasScript,
+    hasRefAudio,
+    payload,
+    transcribedText,
+    wordAccuracyPct,
+    missingWords,
+    addedWords,
+    targetWords,
+    parsedBreakdowns,
+  } = params;
+
+  const dsp = payload.dspMetrics;
+  const questions: Record<string, any> = {
+    accentCheck: {
+      type: 'score',
+      instructions:
+        'Evaluate the speaker accent naturalness and consistency throughout [TARGET AUDIO SAMPLE TO AUDIT]' +
+        (hasRefAudio ? ' and alignment with [EPISODE SPEAKER SIMILARITY REFERENCE AUDIO].' : '.'),
+      criteria: SIX_LEVEL_QUALITY_RUBRIC(
+        'Severe unnatural accent breaks or completely mismatched accent.',
+        'Completely consistent, natural accent throughout.',
+      ),
+    },
+    accent_consistency: {
+      type: 'choice',
+      instructions: 'Classify the accent consistency across [TARGET AUDIO SAMPLE TO AUDIT].',
+      criteria: {
+        consistent: 'Accent stays steady and natural from start to finish.',
+        minor_drift: 'Slight occasional shift on a few words.',
+        inconsistent: 'Noticeable mid-sentence or frequent accent switching.',
+      },
+    },
+    backgroundNoise: {
+      type: 'score',
+      instructions:
+        'Evaluate background noise, room tone, hiss, hum, and static in [TARGET AUDIO SAMPLE TO AUDIT].' +
+        (dsp
+          ? ` Measured K-weighted noise floor is ${dsp.noiseFloorLufs} LUFS (rubric: 5 = <= -60 LUFS studio silence, 0 = >= -20 LUFS heavy noise).`
+          : ' Rubric: 5 = studio silent <= -60 LUFS, 0 = heavy intrusive noise >= -20 LUFS.'),
+      criteria: SIX_LEVEL_QUALITY_RUBRIC(
+        'Heavy intrusive background noise, hiss, or hum (>= -20 LUFS).',
+        'Studio silent background noise floor (<= -60 LUFS) with zero audible hiss or hum.',
+      ),
+    },
+    speechSignalQuality: {
+      type: 'score',
+      instructions:
+        'Evaluate speech signal intelligibility, spectral fullness, loudness comfort (~ -16 LUFS target), and absence of vocoder buzz, metallic phasing, dropouts, or clipping distortion in [TARGET AUDIO SAMPLE TO AUDIT].' +
+        (dsp
+          ? ` Measured integrated loudness: ${dsp.integratedLufs} LUFS, true peak: ${dsp.truePeakDb} dBTP, clipped samples: ${dsp.clippedSamples}, bandwidth cutoff: ${dsp.highFreqCutoffHz} Hz.`
+          : ''),
+      criteria: SIX_LEVEL_QUALITY_RUBRIC(
+        'Severe spectral problems, dropouts, heavy clipping, or unintelligible distortion.',
+        'Crystal clear, full-spectrum speech near -16 LUFS with zero dropouts or distortion.',
+      ),
+    },
+    clicksAndPops: {
+      type: 'score',
+      instructions:
+        'Evaluate [TARGET AUDIO SAMPLE TO AUDIT] for audible digital clicks, splice pops, mouth clicks, crackles, and waveform discontinuities (distinguishing true clicks/pops from normal speech plosives).' +
+        (dsp && dsp.transientCandidates.length > 0
+          ? ` DSP flagged transient candidates at: ${dsp.transientCandidates.map((t) => `${t.timeSec.toFixed(2)}s`).join(', ')}.`
+          : ' No strong DSP transient candidates detected.'),
+      criteria: SIX_LEVEL_QUALITY_RUBRIC(
+        'Frequent or severe audible clicks, pops, crackles, or splice glitches.',
+        'Completely clean signal with zero audible clicks or pops.',
+      ),
+    },
+  };
+
+  if (hasScript) {
+    questions.emotionalAccuracy = {
+      type: 'score',
+      instructions:
+        'Compare [TARGET AUDIO SAMPLE TO AUDIT] against the Reference Script and any emotional cues (e.g. [whispering], [excited], [angry], [sarcastic]). Rate how accurately the voice conveys the scripted emotions.',
+      criteria: SIX_LEVEL_QUALITY_RUBRIC(
+        'Completely wrong emotion compared to the script.',
+        'Delivery precisely conveys every emotional intent, tone, and cue in the script.',
+      ),
+    };
+    questions.nonVerbalsAccuracy = {
+      type: 'score',
+      instructions:
+        'Evaluate non-verbal vocalizations (breaths, sighs, laughs, coughs, stuttering, vocal inflections) in [TARGET AUDIO SAMPLE TO AUDIT] relative to the Reference Script.',
+      criteria: SIX_LEVEL_QUALITY_RUBRIC(
+        'Missing required non-verbals or distracting unnatural vocal glitches.',
+        'Natural, well-timed non-verbals and inflections with zero unintended artifacts.',
+      ),
+    };
+    questions.prosodyAccuracy = {
+      type: 'score',
+      instructions:
+        'Evaluate rhythm, phrasing, word emphasis, intonation contours (questions rising, statements falling), and punctuation pauses in [TARGET AUDIO SAMPLE TO AUDIT] against the Reference Script.',
+      criteria: SIX_LEVEL_QUALITY_RUBRIC(
+        'Robotic, monotonous, or broken phrasing that contradicts punctuation.',
+        'Expressive, natural prosody with accurate pacing, stress, and intonation.',
+      ),
+    };
+    questions.pronunciationAccuracy = {
+      type: 'score',
+      instructions:
+        'Rate general phonetic pronunciation accuracy, clarity, and absence of slurred or garbled syllables across the whole [TARGET AUDIO SAMPLE TO AUDIT] against the Reference Script.',
+      criteria: SIX_LEVEL_QUALITY_RUBRIC(
+        'Frequent mispronunciations or unintelligible garbled words.',
+        'Crisp, accurate pronunciation across the entire utterance.',
+      ),
+    };
+    questions.audioGenerationAccuracy = {
+      type: 'score',
+      instructions:
+        `Evaluate spoken word fidelity between [TARGET AUDIO SAMPLE TO AUDIT] and the Reference Script. Verbatim transcript word accuracy is ${
+          wordAccuracyPct !== null ? `${wordAccuracyPct}%` : 'unknown'
+        }. Missing words (${missingWords.length}): ${missingWords.slice(0, 12).join(', ') || 'none'}. Added words (${addedWords.length}): ${addedWords.slice(0, 12).join(', ') || 'none'}. Transcript excerpt: "${transcribedText.slice(0, 400)}"`,
+      criteria: SIX_LEVEL_QUALITY_RUBRIC(
+        'Major omissions, hallucinations, or wrong text read.',
+        'All scripted words spoken accurately with zero unintended additions or omissions.',
+      ),
+    };
+  }
+
+  if (hasRefAudio) {
+    questions.speakerSimilarity = {
+      type: 'score',
+      instructions:
+        'Compare the speaker voice identity in [TARGET AUDIO SAMPLE TO AUDIT] directly against [EPISODE SPEAKER SIMILARITY REFERENCE AUDIO] (vocal timbre, pitch register, formant structure, resonance).',
+      criteria: SIX_LEVEL_QUALITY_RUBRIC(
+        'Completely different speaker with zero similarity.',
+        'Exact same speaker voice identity, timbre, and vocal characteristics.',
+      ),
+    };
+    questions.matches_ref_accent = {
+      type: 'noul',
+      instructions:
+        'Does the speaker in [TARGET AUDIO SAMPLE TO AUDIT] have the same regional accent as [EPISODE SPEAKER SIMILARITY REFERENCE AUDIO]?',
+    };
+  }
+
+  // Target Word per-instance IPA and Reference Audio variation questions
+  targetWords.forEach((tw, wIdx) => {
+    const matchedRaw =
+      parsedBreakdowns.find(
+        (b) => String(b?.word || '').trim().toLowerCase() === tw.word.trim().toLowerCase(),
+      ) || {};
+    const rawInstances: any[] = Array.isArray(matchedRaw.instances) ? matchedRaw.instances : [];
+    const hasIpa = tw.ipa.trim().length > 0;
+    const hasVars = tw.variations.length > 0;
+
+    rawInstances.forEach((inst, instIdx) => {
+      const timeSec = Math.max(0, Number(inst?.timeSec ?? 0));
+      const context = String(inst?.spokenContext || tw.word);
+
+      if (hasIpa) {
+        questions[`tw_${wIdx}_inst_${instIdx}_ipa`] = {
+          type: 'score',
+          instructions: `Listen to the spoken instance of Target Word "${tw.word}" in [TARGET AUDIO SAMPLE TO AUDIT] around ${timeSec.toFixed(1)}s ("${context}"). Rate how closely its phonemes match the IPA "${tw.ipa.trim()}".`,
+          criteria: SIX_LEVEL_QUALITY_RUBRIC(
+            'No similarity to the target IPA pronunciation.',
+            'Exact 100% phoneme match to the user-defined IPA spelling.',
+          ),
+        };
+      }
+
+      if (hasVars) {
+        tw.variations.forEach((v, vIdx) => {
+          questions[`tw_${wIdx}_inst_${instIdx}_var_${vIdx}`] = {
+            type: 'score',
+            instructions: `Compare the spoken instance of Target Word "${tw.word}" in [TARGET AUDIO SAMPLE TO AUDIT] around ${timeSec.toFixed(1)}s ("${context}") directly against [TARGET WORD "${tw.word}" REFERENCE VARIATION #${vIdx + 1}: "${v.name}"].`,
+            criteria: SIX_LEVEL_QUALITY_RUBRIC(
+              'No pronunciation similarity to this reference audio variation.',
+              '100% pronunciation match to this reference audio variation.',
+            ),
+          };
+        });
+
+        questions[`tw_${wIdx}_inst_${instIdx}_match`] = {
+          type: 'noul',
+          instructions: `Does the spoken instance of "${tw.word}" around ${timeSec.toFixed(1)}s ("${context}") in [TARGET AUDIO SAMPLE TO AUDIT] acceptably match at least one of its uploaded Reference Audio Variations?`,
+        };
+      }
+    });
+  });
+
+  return questions;
 }
 
 async function attachAudioPart(
@@ -479,8 +696,8 @@ async function runQcAnalysis(payload: AnalyzePayload, onStage?: (stage: string) 
       | { type: 'text'; text: string }
       | { type: 'audio'; mime_type: string; data?: string; uri?: string }
     > = [
-      { type: 'text', text: buildUserPrompt(payload) },
-      { type: 'text', text: `[TARGET AUDIO SAMPLE TO AUDIT: "${payload.targetAudioName}"]` },
+      { type: 'text', text: `${buildUserPrompt(payload)}\n` },
+      { type: 'text', text: `[TARGET AUDIO SAMPLE TO AUDIT: "${payload.targetAudioName}"]\n` },
       await attachAudioPart(
         payload.targetBuffer,
         targetMime,
@@ -493,7 +710,7 @@ async function runQcAnalysis(payload: AnalyzePayload, onStage?: (stage: string) 
     if (hasRefAudio && payload.referenceBuffer) {
       inputParts.push({
         type: 'text',
-        text: `[EPISODE SPEAKER SIMILARITY REFERENCE AUDIO: "${payload.referenceAudioName || 'speaker-ref'}"]`,
+        text: `\n[EPISODE SPEAKER SIMILARITY REFERENCE AUDIO: "${payload.referenceAudioName || 'speaker-ref'}"]\n`,
       });
       inputParts.push(
         await attachAudioPart(
@@ -513,7 +730,7 @@ async function runQcAnalysis(payload: AnalyzePayload, onStage?: (stage: string) 
         const vMime = normalizeAudioMimeType(v.mimeType, v.name);
         inputParts.push({
           type: 'text',
-          text: `[TARGET WORD "${tw.word}" REFERENCE VARIATION #${vIdx + 1}: "${v.name}"]`,
+          text: `\n[TARGET WORD "${tw.word}" REFERENCE VARIATION #${vIdx + 1}: "${v.name}"]\n`,
         });
         inputParts.push(
           await attachAudioPart(v.buffer, vMime, v.name, useFilesApi, uploadedGeminiFiles),
@@ -523,13 +740,13 @@ async function runQcAnalysis(payload: AnalyzePayload, onStage?: (stage: string) 
 
     onStage?.(
       hasTargetWords
-        ? `Evaluating 10 QC dimensions + ${targetWords.length} Target Word(s)...`
-        : 'Evaluating 10 QC dimensions...',
+        ? `Transcribing audio & locating ${targetWords.length} Target Word(s)...`
+        : 'Transcribing audio & extracting acoustic findings...',
     );
 
     const interaction = await callGeminiWithRetry(() =>
       ai.interactions.create({
-        model: MODEL_ID,
+        model: EXTRACTION_MODEL_ID,
         system_instruction: buildSystemInstruction(hasTargetWords),
         input: inputParts as any,
         generation_config: {
@@ -555,6 +772,59 @@ async function runQcAnalysis(payload: AnalyzePayload, onStage?: (stage: string) 
     const diff = hasScript
       ? computeWordDiff(payload.referenceScript || '', transcribedText)
       : { diffTokens: [], missingWords: [], addedWords: [], wordAccuracyPct: null };
+
+    const rawBreakdowns: any[] = Array.isArray(parsed.targetWordBreakdowns)
+      ? parsed.targetWordBreakdowns
+      : [];
+
+    onStage?.('Running calibrated rubric scoring with gemini-decision-2...');
+
+    const decisionQuestions = buildDecisionQuestions({
+      hasScript,
+      hasRefAudio,
+      payload,
+      transcribedText,
+      wordAccuracyPct: diff.wordAccuracyPct,
+      missingWords: diff.missingWords,
+      addedWords: diff.addedWords,
+      targetWords,
+      parsedBreakdowns: rawBreakdowns,
+    });
+
+    const decisionResponse = await callGeminiWithRetry(() =>
+      decisionsAi.decisions.create({
+        model: DECISIONS_MODEL_ID,
+        input: inputParts as any,
+        questions: decisionQuestions,
+      }),
+    );
+
+    const answers = decisionResponse?.answers;
+    if (!answers) {
+      const blockReason = (decisionResponse as any)?.prompt_feedback?.block_reason;
+      throw Object.assign(
+        new Error(
+          blockReason
+            ? `Decisions API blocked input (${blockReason}).`
+            : 'Decisions API returned no rubric answers.',
+        ),
+        { status: 502 },
+      );
+    }
+
+    const readDecisionScore = (key: string): number | null => {
+      const ans = answers[key];
+      if (ans?.type === 'score' && typeof ans.score === 'number') {
+        return clampScore(ans.score);
+      }
+      return null;
+    };
+
+    const maxDurationSec = payload.dspMetrics?.durationSec;
+    const clampTimeSec = (t: number) => {
+      const nonNeg = Math.max(0, Number.isFinite(t) ? t : 0);
+      return maxDurationSec && maxDurationSec > 0 ? Math.min(maxDurationSec, nonNeg) : nonNeg;
+    };
 
     const scriptOnlyKeys = new Set<MetricKey>([
       'emotionalAccuracy',
@@ -613,7 +883,14 @@ async function runQcAnalysis(payload: AnalyzePayload, onStage?: (stage: string) 
         continue;
       }
 
-      const score = clampScore(Number(rawMetric.score ?? 0));
+      const decisionScore = readDecisionScore(key);
+      if (decisionScore === null) {
+        throw Object.assign(
+          new Error(`Decisions API did not return a score for metric "${key}".`),
+          { status: 502 },
+        );
+      }
+
       const findings: string[] = Array.isArray(rawMetric.findings)
         ? rawMetric.findings.map((f: unknown) => String(f))
         : [];
@@ -630,13 +907,13 @@ async function runQcAnalysis(payload: AnalyzePayload, onStage?: (stage: string) 
       metrics[key] = {
         key,
         label: METRIC_LABELS[key],
-        score,
-        status: scoreToStatus(score),
+        score: decisionScore,
+        status: scoreToStatus(decisionScore),
         summary: String(rawMetric.summary || ''),
         findings,
         timestamps: Array.isArray(rawMetric.timestamps)
           ? rawMetric.timestamps.map((t: any) => ({
-              timeSec: Number(t.timeSec ?? 0),
+              timeSec: clampTimeSec(Number(t.timeSec ?? 0)),
               label: String(t.label ?? ''),
               severity: t.severity === 'critical' || t.severity === 'warn' ? t.severity : 'info',
             }))
@@ -644,17 +921,14 @@ async function runQcAnalysis(payload: AnalyzePayload, onStage?: (stage: string) 
       };
     }
 
-    // Build Pronunciation Details (A, B, C, D) and Target Word Breakdowns
+    // Build Pronunciation Details (A, B, C, D) and Target Word Breakdowns scored by gemini-decision-2
     const generalScore = metrics.pronunciationAccuracy.score; // A: unchanged General Pronunciation Accuracy
-    const rawBreakdowns: any[] = Array.isArray(parsed.targetWordBreakdowns)
-      ? parsed.targetWordBreakdowns
-      : [];
 
     const targetWordBreakdowns: TargetWordBreakdown[] = [];
     const ipaWordScores: number[] = [];
     const refWordScores: number[] = [];
 
-    for (const tw of targetWords) {
+    targetWords.forEach((tw, wIdx) => {
       const matchedRaw =
         rawBreakdowns.find(
           (b) => String(b?.word || '').trim().toLowerCase() === tw.word.trim().toLowerCase(),
@@ -666,44 +940,48 @@ async function runQcAnalysis(payload: AnalyzePayload, onStage?: (stage: string) 
       const hasVars = uploadedVariationNames.length > 0;
 
       const rawInstances: any[] = Array.isArray(matchedRaw.instances) ? matchedRaw.instances : [];
-      const instances: TargetWordInstanceResult[] = rawInstances.map((inst, idx) => {
+      const instances: TargetWordInstanceResult[] = rawInstances.map((inst, instIdx) => {
         const rawVarScores: any[] = Array.isArray(inst?.variationScores) ? inst.variationScores : [];
-        const variationScores = uploadedVariationNames.map((vName) => {
-          const found = rawVarScores.find(
-            (vs) => String(vs?.variationName || '').trim().toLowerCase() === vName.toLowerCase(),
+        const variationScores = tw.variations.map((v, vIdx) => {
+          const foundNote = rawVarScores.find(
+            (vs) => String(vs?.variationName || '').trim().toLowerCase() === v.name.toLowerCase(),
           );
+          const decVarScore = readDecisionScore(`tw_${wIdx}_inst_${instIdx}_var_${vIdx}`);
           return {
-            variationName: vName,
-            score: found ? clampScore(Number(found.score ?? 0)) : 0,
-            notes: found ? String(found.notes || '') : 'Not matched',
+            variationName: v.name,
+            score: decVarScore ?? 0,
+            notes: foundNote ? String(foundNote.notes || '') : '',
           };
         });
 
-        const rawMatchedName = String(inst?.matchedVariationName || '').trim();
+        const matchAns = answers[`tw_${wIdx}_inst_${instIdx}_match`];
+        const hasMatchProb = matchAns?.type === 'noul' ? matchAns.noul : 0;
+        const bestVar = variationScores.reduce<{ variationName: string; score: number } | null>(
+          (best, cur) => (!best || cur.score > best.score ? cur : best),
+          null,
+        );
+
         const isNoMatch =
           !hasVars ||
-          !rawMatchedName ||
-          /^no\s*match$/i.test(rawMatchedName) ||
-          Number(inst?.instanceReferenceScore ?? 0) <= 0;
+          !bestVar ||
+          hasMatchProb < 0.45 ||
+          bestVar.score < 2.0;
 
-        let instanceReferenceScore: number | null = null;
-        if (hasVars) {
-          if (isNoMatch) {
-            instanceReferenceScore = 0;
-          } else {
-            const bestVarScore = variationScores.reduce((acc, cur) => Math.max(acc, cur.score), 0);
-            const rawRefScore = clampScore(Number(inst?.instanceReferenceScore ?? bestVarScore));
-            instanceReferenceScore = rawRefScore > 0 ? rawRefScore : bestVarScore;
-          }
-        }
+        const instanceReferenceScore: number | null = hasVars
+          ? isNoMatch
+            ? 0
+            : bestVar!.score
+          : null;
+
+        const decIpaScore = hasIpa ? readDecisionScore(`tw_${wIdx}_inst_${instIdx}_ipa`) : null;
 
         return {
-          instanceIndex: Number(inst?.instanceIndex ?? idx + 1),
-          timeSec: Math.max(0, Number(inst?.timeSec ?? 0)),
+          instanceIndex: Number(inst?.instanceIndex ?? instIdx + 1),
+          timeSec: clampTimeSec(Number(inst?.timeSec ?? 0)),
           spokenContext: String(inst?.spokenContext || tw.word),
-          ipaScore: hasIpa ? clampScore(Number(inst?.ipaScore ?? 0)) : null,
+          ipaScore: hasIpa ? (decIpaScore ?? 0) : null,
           ipaNotes: String(inst?.ipaNotes || ''),
-          matchedVariationName: hasVars ? (isNoMatch ? 'No Match' : rawMatchedName) : null,
+          matchedVariationName: hasVars ? (isNoMatch ? 'No Match' : bestVar!.variationName) : null,
           instanceReferenceScore,
           variationScores,
         };
@@ -764,7 +1042,7 @@ async function runQcAnalysis(payload: AnalyzePayload, onStage?: (stage: string) 
               : `Detected ${instances.length} instance(s) in audio.`),
         ),
       });
-    }
+    });
 
     const targetWordsIpaScore =
       ipaWordScores.length > 0
@@ -846,6 +1124,26 @@ async function runQcAnalysis(payload: AnalyzePayload, onStage?: (stage: string) 
     const verdict: QcReport['verdict'] =
       overallScore >= 4.0 ? 'Approved' : overallScore >= 2.8 ? 'Needs Review' : 'Rejected';
 
+    const consistencyAns = answers.accent_consistency;
+    const consistencyValue: 'Consistent' | 'Minor Drift' | 'Inconsistent' =
+      consistencyAns?.type === 'choice'
+        ? consistencyAns.choice === 'minor_drift'
+          ? 'Minor Drift'
+          : consistencyAns.choice === 'inconsistent'
+            ? 'Inconsistent'
+            : 'Consistent'
+        : parsed.accentAnalysis?.consistency === 'Minor Drift' ||
+            parsed.accentAnalysis?.consistency === 'Inconsistent'
+          ? parsed.accentAnalysis.consistency
+          : 'Consistent';
+
+    const matchRefAns = answers.matches_ref_accent;
+    const matchesReferenceAccent = hasRefAudio
+      ? matchRefAns?.type === 'noul'
+        ? matchRefAns.noul >= 0.5
+        : Boolean(parsed.accentAnalysis?.matchesReferenceAccent)
+      : null;
+
     return {
       overallScore,
       verdict,
@@ -862,18 +1160,12 @@ async function runQcAnalysis(payload: AnalyzePayload, onStage?: (stage: string) 
       },
       accentAnalysis: {
         detectedAccent: String(parsed.accentAnalysis?.detectedAccent || 'Undetermined'),
-        consistency:
-          parsed.accentAnalysis?.consistency === 'Minor Drift' ||
-          parsed.accentAnalysis?.consistency === 'Inconsistent'
-            ? parsed.accentAnalysis.consistency
-            : 'Consistent',
-        matchesReferenceAccent: hasRefAudio
-          ? Boolean(parsed.accentAnalysis?.matchesReferenceAccent)
-          : null,
+        consistency: consistencyValue,
+        matchesReferenceAccent,
         notes: String(parsed.accentAnalysis?.notes || ''),
       },
       analyzedAt: new Date().toISOString(),
-      modelUsed: MODEL_ID,
+      modelUsed: DECISIONS_MODEL_ID,
     };
   } finally {
     for (const fileName of uploadedGeminiFiles) {

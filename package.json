@@ -14,7 +14,7 @@
     "preview": "vite preview --port=3000 --host=0.0.0.0"
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
+    "@google/genai": "^3.11.1",
     "@tailwindcss/vite": "^4.3.5",
     "@types/express": "^5.0.6",
     "@vitejs/plugin-react": "^6.1.1",
