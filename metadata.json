@@ -1,0 +1,8 @@
+{
+  "name": "Aitoreya_TTS \u0026 GEN AI_QC Tool",
+  "description": "This app will QC procedurally generated audio files",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
